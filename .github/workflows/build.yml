@@ -15,22 +15,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: pip install pyautogui pillow rapidocr-onnxruntime numpy pyinstaller
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: Build EXE
-        run: >
-          pyinstaller --noconfirm --onefile --console --name "lol-accept"
-          --hidden-import=rapidocr_onnxruntime
-          --hidden-import=onnxruntime
-          --collect-all rapidocr_onnxruntime
-          --collect-all onnxruntime
-          accept_clicker.py
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Prepare artifact
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\lol-accept.exe dist\lol-accept.exe
 
       - name: Get short commit SHA
         id: vars
