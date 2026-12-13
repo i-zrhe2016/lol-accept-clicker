@@ -339,7 +339,7 @@ fn run() -> Result<()> {
         }
 
         if let Some(region) = locked_region {
-            match scan_region(&ocr, region, cfg.scale, ocr::MatchMode::Loose, cfg.debug) {
+            match scan_region(&ocr, region, cfg.scale, cfg.debug) {
                 Ok(scan) => {
                     if let Some(found) = scan.hit.filter(|found| {
                         locked_client.is_none_or(|window| window.owns_point(found.x, found.y))
@@ -384,7 +384,7 @@ fn run() -> Result<()> {
                             println!("客户端窗口已恢复可见，继续检测。");
                         }
                         announced_hidden = false;
-                        match ocr.scan(area, 1, ocr::MatchMode::Strict, cfg.debug) {
+                        match ocr.scan(area, 1, ocr::MatchMode::Locate, cfg.debug) {
                             Ok(scan) => {
                                 print_debug_lines(&scan, cfg.debug);
                                 if let Some(found) = scan.hit.filter(|found| {
@@ -460,7 +460,7 @@ fn run() -> Result<()> {
                 } else {
                     match click::click_at(found.x, found.y) {
                         Ok(()) => {
-                            println!("  已点击接受");
+                            println!("  已发送「接受」点击");
                             last_click = Some(Instant::now());
                         }
                         Err(err) => eprintln!("  点击失败: {err:#}"),
@@ -499,7 +499,6 @@ fn scan_region(
     ocr: &ocr::Ocr,
     region: Region,
     preferred_scale: i32,
-    mode: ocr::MatchMode,
     debug: bool,
 ) -> Result<ocr::Scan> {
     let mut scales = Vec::with_capacity(3);
@@ -516,7 +515,7 @@ fn scan_region(
     let mut last_scan: Option<ocr::Scan> = None;
     let mut last_error: Option<anyhow::Error> = None;
     for scale in scales {
-        match ocr.scan(region, scale, mode, debug) {
+        match ocr.scan(region, scale, ocr::MatchMode::Monitor, debug) {
             Ok(scan) => {
                 if scan.hit.is_some() {
                     print_debug_lines(&scan, debug);

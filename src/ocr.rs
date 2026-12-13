@@ -21,10 +21,10 @@ pub struct Hit {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MatchMode {
-    /// 宽松匹配：包含「接受」「接」或 accept。适用于已锁定的按钮区域。
-    Loose,
-    /// 严格匹配：整行文字必须基本等于「接受」或 accept。用于自动全屏查找，避免误判。
-    Strict,
+    /// 监控已锁定或手动选择的区域，允许较小的按钮文字。
+    Monitor,
+    /// 自动定位时过滤过小的文字，减少误判。
+    Locate,
 }
 
 pub struct Scan {
@@ -33,7 +33,6 @@ pub struct Scan {
 }
 
 struct RawWord {
-    text: String,
     x: f32,
     y: f32,
     w: f32,
@@ -83,36 +82,20 @@ impl Ocr {
         let max_y = region.bottom().saturating_sub(1);
 
         for line in &raw_lines {
-            let mut union: Option<(f32, f32, f32, f32)> = None;
-            let mut matched_word: Option<(f32, f32, f32, f32)> = None;
-
+            let mut union = None;
             for word in &line.words {
                 union = Some(union_rect(union, word.x, word.y, word.w, word.h));
-                if mode == MatchMode::Loose
-                    && matched_word.is_none()
-                    && is_accept(&word.text)
-                {
-                    matched_word = Some((word.x, word.y, word.w, word.h));
-                }
             }
-
-            let matches = match mode {
-                MatchMode::Strict => is_accept_strict(&line.text),
-                MatchMode::Loose => is_accept(&line.text),
-            };
             if !line.text.is_empty() || union.is_some() {
                 recognized.push(line.text.clone());
             }
 
-            if !matches {
+            // 状态文字（例如「已接受」）不能因为包含按钮文字而触发点击。
+            if !is_accept_label(&line.text) {
                 continue;
             }
 
-            let target = match mode {
-                MatchMode::Strict => union,
-                MatchMode::Loose => matched_word.or(union),
-            };
-            let Some((x, y, w, h)) = target else {
+            let Some((x, y, w, h)) = union else {
                 continue;
             };
             if w < 1.0 || h < 1.0 {
@@ -128,7 +111,7 @@ impl Ocr {
             .clamp_to(region);
 
             // 自动查找时过滤过小的文字，减少聊天/网页文字的误判。
-            if mode == MatchMode::Strict && (screen_rect.w < 24 || screen_rect.h < 12) {
+            if mode == MatchMode::Locate && (screen_rect.w < 24 || screen_rect.h < 12) {
                 continue;
             }
 
@@ -181,7 +164,6 @@ impl Ocr {
             for word in &line.Words()? {
                 let rect = word.BoundingRect()?;
                 words.push(RawWord {
-                    text: word.Text()?.to_string(),
                     x: rect.X,
                     y: rect.Y,
                     w: rect.Width,
@@ -244,22 +226,10 @@ fn create_engine() -> Result<OcrEngine> {
     })
 }
 
-fn is_accept(text: &str) -> bool {
-    let compact = compact_text(text);
-    compact.contains("接受")
-        || compact.contains('接')
-        || compact.to_ascii_lowercase().contains("accept")
-}
-
-fn is_accept_strict(text: &str) -> bool {
-    let compact = compact_text(text);
-    compact == "接受"
-        || compact.eq_ignore_ascii_case("accept")
-        || (compact.starts_with("接受") && compact.chars().count() <= 4)
-}
-
-fn compact_text(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
+fn is_accept_label(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let label = compact.trim_end_matches(['。', '！', '.', '!']);
+    label == "接受" || label.eq_ignore_ascii_case("accept")
 }
 
 fn union_rect(
@@ -286,26 +256,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_accept_variants() {
-        assert!(is_accept("接受"));
-        assert!(is_accept("接 受"));
-        assert!(is_accept("按接受"));
-        assert!(is_accept("接"));
-        assert!(is_accept("ACCEPT"));
-        assert!(!is_accept("拒绝"));
-        assert!(!is_accept("取消"));
-        assert!(!is_accept(""));
+    fn matches_accept_labels() {
+        for label in ["接受", "接 受", "接受。", "Accept", " ACCEPT! "] {
+            assert!(is_accept_label(label), "{label:?}");
+        }
     }
 
     #[test]
-    fn strict_match_rejects_sentences() {
-        assert!(is_accept_strict("接受"));
-        assert!(is_accept_strict("接 受"));
-        assert!(is_accept_strict("接受。"));
-        assert!(is_accept_strict("Accept"));
-        assert!(!is_accept_strict("请点击接受按钮"));
-        assert!(!is_accept_strict("接受好友请求"));
-        assert!(!is_accept_strict("接"));
+    fn ignores_status_text_and_partial_labels() {
+        for text in [
+            "已接受",
+            "已 接 受",
+            "接受中",
+            "接受成功",
+            "Accepted",
+            "Not accepted",
+            "按接受",
+            "接受好友请求",
+            "接",
+            "拒绝",
+            "",
+        ] {
+            assert!(!is_accept_label(text), "{text:?}");
+        }
     }
 
     #[test]
