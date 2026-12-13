@@ -7,9 +7,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-    GWL_EXSTYLE, GW_OWNER, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    EnumWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindowAsync,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Clone, Copy)]
@@ -28,6 +29,10 @@ impl ClientWindow {
             let window = WindowFromPoint(POINT { x, y });
             GetAncestor(window, GA_ROOT) == self.hwnd
         }
+    }
+
+    pub fn is_foreground(self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
     }
 
     pub fn restore(self) -> bool {
