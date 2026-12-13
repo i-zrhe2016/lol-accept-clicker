@@ -243,6 +243,9 @@ fn run() -> Result<()> {
     }
 
     println!("提示: 运行中可按 Ctrl+Alt+Q 停止\n");
+    println!(
+        "权限提示: 若英雄联盟客户端以管理员身份运行，请也以管理员身份运行本程序，否则模拟点击可能被 Windows 拦截。\n"
+    );
 
     acquire_single_instance()?;
 
