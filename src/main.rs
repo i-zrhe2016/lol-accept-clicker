@@ -458,7 +458,7 @@ fn run() -> Result<()> {
                 if cfg.dry_run {
                     println!("  [dry-run] 未点击");
                 } else {
-                    match click::click_at(found.x, found.y) {
+                    match click::click_at(found, locked_client, cfg.debug) {
                         Ok(()) => {
                             println!("  已发送「接受」点击");
                             last_click = Some(Instant::now());
