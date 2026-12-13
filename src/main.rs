@@ -36,7 +36,7 @@ const VT_Q: u32 = 0x51;
 const SEARCH_THROTTLE: Duration = Duration::from_millis(2000);
 const MISS_BEFORE_RELOCATE: u32 = 3;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub x: i32,
     pub y: i32,
@@ -291,12 +291,15 @@ fn run() -> Result<()> {
     println!("OCR 引擎就绪，识别语言: {}", ocr.language_tag());
     if auto_mode {
         let client = autofind::league_client();
-        let range = match (client.region, client.running) {
-            (Some(region), _) => format!(
-                "英雄联盟客户端窗口 x={} y={} w={} h={}",
-                region.x, region.y, region.w, region.h
-            ),
-            (None, true) => "客户端窗口当前不可见（最小化？），恢复窗口后自动开始".to_string(),
+        let range = match (client.visible, client.running) {
+            (Some(window), _) => {
+                let region = window.region;
+                format!(
+                    "英雄联盟客户端窗口 x={} y={} w={} h={}",
+                    region.x, region.y, region.w, region.h
+                )
+            }
+            (None, true) => "客户端窗口当前不可见，将尝试自动恢复".to_string(),
             (None, false) => "整个屏幕（未找到客户端窗口）".to_string(),
         };
         println!("自动查找范围: {range}");
@@ -312,6 +315,7 @@ fn run() -> Result<()> {
     }
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst));
 
+    let mut locked_client: Option<autofind::ClientWindow> = None;
     let mut last_click: Option<Instant> = None;
     let mut last_search: Option<Instant> = None;
     let mut miss_streak = 0u32;
@@ -326,10 +330,20 @@ fn run() -> Result<()> {
         let started = Instant::now();
         let mut hit: Option<ocr::Hit> = None;
 
+        if locked_client.is_some_and(|window| !window.is_current()) {
+            locked_client = None;
+            locked_region = None;
+            last_search = None;
+            miss_streak = 0;
+            announced_waiting = false;
+        }
+
         if let Some(region) = locked_region {
             match scan_region(&ocr, region, cfg.scale, ocr::MatchMode::Loose, cfg.debug) {
                 Ok(scan) => {
-                    if let Some(found) = scan.hit {
+                    if let Some(found) = scan.hit.filter(|found| {
+                        locked_client.is_none_or(|window| window.owns_point(found.x, found.y))
+                    }) {
                         hit = Some(found);
                         miss_streak = 0;
                         announced_waiting = false;
@@ -340,6 +354,7 @@ fn run() -> Result<()> {
                                 println!("锁定区域连续未命中，重新自动定位...");
                             }
                             locked_region = None;
+                            locked_client = None;
                             miss_streak = 0;
                             announced_waiting = false;
                         }
@@ -351,6 +366,7 @@ fn run() -> Result<()> {
                     miss_streak += 1;
                     if auto_mode && miss_streak >= MISS_BEFORE_RELOCATE {
                         locked_region = None;
+                        locked_client = None;
                         miss_streak = 0;
                     }
                 }
@@ -361,13 +377,21 @@ fn run() -> Result<()> {
                 .unwrap_or(true);
             if due {
                 last_search = Some(Instant::now());
-                match auto_search_area() {
+                let client = autofind::league_client();
+                match auto_search_area(&client) {
                     Ok(Some(area)) => {
+                        if announced_hidden && client.visible.is_some() {
+                            println!("客户端窗口已恢复可见，继续检测。");
+                        }
                         announced_hidden = false;
                         match ocr.scan(area, 1, ocr::MatchMode::Strict, cfg.debug) {
                             Ok(scan) => {
                                 print_debug_lines(&scan, cfg.debug);
-                                if let Some(found) = scan.hit {
+                                if let Some(found) = scan.hit.filter(|found| {
+                                    client.visible.is_none_or(|window| {
+                                        window.owns_point(found.x, found.y)
+                                    })
+                                }) {
                                     let region = expand_region(found.rect);
                                     println!(
                                         "[{}] 自动定位到「接受」({}, {})，监控区域 x={} y={} w={} h={}",
@@ -380,6 +404,7 @@ fn run() -> Result<()> {
                                         region.h
                                     );
                                     locked_region = Some(region);
+                                    locked_client = client.visible;
                                     hit = Some(found);
                                     miss_streak = 0;
                                     announced_waiting = false;
@@ -396,9 +421,14 @@ fn run() -> Result<()> {
                     }
                     // 客户端在运行但窗口不可见：不要退回到全屏，避免误点其它程序的「接受」。
                     Ok(None) => {
+                        if let Some(window) = client.restorable {
+                            if !window.restore() && cfg.debug {
+                                eprintln!("  无法提交客户端窗口恢复请求，将重试");
+                            }
+                        }
                         if !announced_hidden {
                             println!(
-                                "[{}] 客户端窗口当前不可见（最小化？），请恢复窗口；等待中...",
+                                "[{}] 客户端窗口当前不可见，等待自动恢复...",
                                 chrono::Local::now().format("%H:%M:%S")
                             );
                             announced_hidden = true;
@@ -520,12 +550,9 @@ fn print_debug_lines(scan: &ocr::Scan, debug: bool) {
 }
 
 /// 返回本轮 OCR 的搜索范围；`None` 表示客户端在运行但窗口不可见。
-fn auto_search_area() -> Result<Option<Region>> {
-    let client = autofind::league_client();
-    if let Some(region) = client.region {
-        if let Some(region) = clamp_to_screen(region) {
-            return Ok(Some(region));
-        }
+fn auto_search_area(client: &autofind::ClientInfo) -> Result<Option<Region>> {
+    if let Some(region) = client.visible.and_then(|window| clamp_to_screen(window.region)) {
+        return Ok(Some(region));
     }
     if client.running {
         return Ok(None);
