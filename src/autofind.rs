@@ -2,49 +2,60 @@
 
 use crate::Region;
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetAncestor, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindowAsync, WindowFromPoint, GA_ROOT,
+    GWL_EXSTYLE, GW_OWNER, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 
-#[derive(Clone, Copy, Default)]
-pub struct ClientInfo {
-    /// 可用于 OCR 的客户端窗口矩形。
-    pub region: Option<Region>,
-    /// 客户端进程是否存在（即使窗口已最小化）。
-    pub running: bool,
+#[derive(Clone, Copy)]
+pub struct ClientWindow {
+    hwnd: HWND,
+    pub region: Region,
 }
 
-struct SearchContext {
-    best_area: u64,
-    best_rect: Option<Region>,
-    running: bool,
+impl ClientWindow {
+    pub fn is_current(self) -> bool {
+        visible_region(self.hwnd) == Some(self.region)
+    }
+
+    pub fn owns_point(self, x: i32, y: i32) -> bool {
+        unsafe {
+            let window = WindowFromPoint(POINT { x, y });
+            GetAncestor(window, GA_ROOT) == self.hwnd
+        }
+    }
+
+    pub fn restore(self) -> bool {
+        unsafe { ShowWindowAsync(self.hwnd, SW_SHOWNOACTIVATE).as_bool() }
+    }
+}
+
+#[derive(Default)]
+pub struct ClientInfo {
+    pub visible: Option<ClientWindow>,
+    pub restorable: Option<ClientWindow>,
+    pub running: bool,
 }
 
 /// 查找英雄联盟客户端窗口。
 pub fn league_client() -> ClientInfo {
-    let mut context = SearchContext {
-        best_area: 0,
-        best_rect: None,
-        running: false,
-    };
+    let mut client = ClientInfo::default();
     unsafe {
         let _ = EnumWindows(
             Some(enum_window),
-            LPARAM(&mut context as *mut SearchContext as isize),
+            LPARAM(&mut client as *mut ClientInfo as isize),
         );
     }
-    ClientInfo {
-        region: context.best_rect,
-        running: context.running,
-    }
+    client
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let context = &mut *(lparam.0 as *mut SearchContext);
+    let client = &mut *(lparam.0 as *mut ClientInfo);
 
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -73,32 +84,68 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !path.ends_with("leagueclientux.exe") && !path.ends_with("leagueclient.exe") {
         return BOOL(1);
     }
-    context.running = true;
+    client.running = true;
 
-    // 最小化、不可见或过小的窗口不能用于截图，但上面的 running 已经记录了。
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+    let (candidate, region) = if let Some(region) = visible_region(hwnd) {
+        (&mut client.visible, region)
+    } else if let Some(region) = restorable_region(hwnd) {
+        (&mut client.restorable, region)
+    } else {
         return BOOL(1);
-    }
+    };
 
-    let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err() {
-        return BOOL(1);
-    }
-    let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
-    if width < 200 || height < 150 || rect.left <= -10_000 || rect.top <= -10_000 {
-        return BOOL(1);
-    }
-
-    let area = width as u64 * height as u64;
-    if area > context.best_area {
-        context.best_area = area;
-        context.best_rect = Some(Region {
-            x: rect.left,
-            y: rect.top,
-            w: width,
-            h: height,
-        });
+    if candidate.is_none_or(|current| area(region) > area(current.region)) {
+        *candidate = Some(ClientWindow { hwnd, region });
     }
     BOOL(1)
+}
+
+fn visible_region(hwnd: HWND) -> Option<Region> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        window_region(rect)
+    }
+}
+
+fn restorable_region(hwnd: HWND) -> Option<Region> {
+    unsafe {
+        let minimized = IsIconic(hwnd).as_bool();
+        if !minimized {
+            // 隐藏的辅助窗口也可能属于客户端，只恢复主窗口候选。
+            if IsWindowVisible(hwnd).as_bool()
+                || GetWindow(hwnd, GW_OWNER).is_ok()
+                || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
+            {
+                return None;
+            }
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut placement).ok()?;
+        window_region(placement.rcNormalPosition)
+    }
+}
+
+fn window_region(rect: RECT) -> Option<Region> {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 200 || h < 150 || rect.left <= -10_000 || rect.top <= -10_000 {
+        return None;
+    }
+    Some(Region {
+        x: rect.left,
+        y: rect.top,
+        w,
+        h,
+    })
+}
+
+fn area(region: Region) -> u64 {
+    region.w as u64 * region.h as u64
 }
